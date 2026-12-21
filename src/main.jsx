@@ -273,6 +273,56 @@ function App() {
     }
   }
 
+  async function skipRound() {
+    if (!host || gameRoom?.status !== 'playing') return;
+
+    const activePhases = [
+      'waiting_player1',
+      'choose_type',
+      'waiting_player2',
+      'submit_prompt',
+      'action'
+    ];
+
+    if (!activePhases.includes(gameRoom?.gamePhase)) return;
+
+    try {
+      const roomRef = doc(db, 'rooms', room);
+
+      await runTransaction(db, async tx => {
+        const snap = await tx.get(roomRef);
+
+        if (!snap.exists()) throw new Error('Room not found.');
+
+        const data = snap.data();
+
+        // Only the host can skip an unfinished round; the phase guard
+        // ensures that the round can award points only once.
+        if (
+          data.hostId !== uid ||
+          !activePhases.includes(data.gamePhase)
+        ) return;
+
+        const scores = { ...(data.scores || {}) };
+
+        players.forEach(p => {
+          scores[p.id] = (scores[p.id] || 0) + 5;
+        });
+
+        tx.update(roomRef, {
+          scores,
+          gamePhase: 'completed',
+          roundResult: 'skipped'
+        });
+      });
+
+      setNotice('Round skipped! Everyone received 5 points.');
+    } catch (e) {
+      console.error('TRUTHIFY skip error:', e);
+      setNotice(`${e.code || 'Error'}: ${e.message}`);
+    }
+  }
+
   async function nextRound() {
     if (!host || gameRoom?.gamePhase !== 'completed') return;
     try {
@@ -406,6 +456,15 @@ function App() {
               ) : (
                 <>
                   <p className="muted">Everyone sees the same round and player selections.</p>
+
+                  {host &&
+                    ['waiting_player1', 'choose_type', 'waiting_player2',
+                     'submit_prompt', 'action'].includes(phase) && (
+                      <button className="secondary full" onClick={skipRound}>
+                        ⏭ SKIP ROUND — EVERYONE +5
+                      </button>
+                  )}
+
                   <h3>Player 1</h3>
                   <div className="prompt">{player1?.name || 'Waiting for selection'}</div>
 
@@ -473,9 +532,11 @@ function App() {
                     <>
                       <h2>🎉 ROUND COMPLETED!</h2>
                       <p>
-                        {gameRoom.roundResult === 'passed'
-                          ? 'Player 1 passed. Eligible players received 5 points.'
-                          : 'Challenge completed. Player 1 received 10 points and Player 2 received 5.'}
+                        {gameRoom.roundResult === 'skipped'
+                          ? 'Host skipped the round. Everyone received 5 points!'
+                          : gameRoom.roundResult === 'passed'
+                            ? 'Player 1 passed. Eligible players received 5 points.'
+                            : 'Challenge completed. Player 1 received 10 points and Player 2 received 5.'}
                       </p>
                       <p>Ready for another round?</p>
                       {host ? (
