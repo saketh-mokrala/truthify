@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   collection, doc, getDoc, getDocs, onSnapshot, orderBy, query,
-  serverTimestamp, setDoc, addDoc, updateDoc, limit
+  serverTimestamp, setDoc, addDoc, updateDoc, limit, runTransaction
 } from 'firebase/firestore';
 import { db, ensureSignedIn, firebaseReady } from './firebase';
 import './style.css';
@@ -79,6 +79,7 @@ function App() {
         round: 1,
         mode,
         maxPlayers: 13,
+        scores: { [uid]: 0 },
         gamePhase: 'lobby',
         player1Id: null,
         player2Id: null,
@@ -225,13 +226,49 @@ function App() {
     }
   }
 
-  async function completeRound() {
+  async function completeRound(pass = false) {
     if (uid !== gameRoom?.player1Id || gameRoom?.gamePhase !== 'action') return;
+
     try {
-      await updateDoc(doc(db, 'rooms', room), {
-        gamePhase: 'completed'
+      const roomRef = doc(db, 'rooms', room);
+
+      await runTransaction(db, async tx => {
+        const snap = await tx.get(roomRef);
+
+        if (!snap.exists()) {
+          throw new Error('Room not found.');
+        }
+
+        const data = snap.data();
+
+        // Only the first valid response can score this round.
+        if (data.gamePhase !== 'action' || data.player1Id !== uid) return;
+
+        const scores = { ...(data.scores || {}) };
+
+        if (pass) {
+          // Every current player except Player 1 receives 5 points.
+          players.forEach(p => {
+            if (p.id !== data.player1Id) {
+              scores[p.id] = (scores[p.id] || 0) + 5;
+            }
+          });
+        } else {
+          scores[data.player1Id] = (scores[data.player1Id] || 0) + 10;
+
+          if (data.player2Id) {
+            scores[data.player2Id] = (scores[data.player2Id] || 0) + 5;
+          }
+        }
+
+        tx.update(roomRef, {
+          scores,
+          gamePhase: 'completed',
+          roundResult: pass ? 'passed' : 'completed'
+        });
       });
     } catch (e) {
+      console.error('TRUTHIFY scoring error:', e);
       setNotice(`${e.code || 'Error'}: ${e.message}`);
     }
   }
@@ -340,7 +377,7 @@ function App() {
                 <div className="player" key={p.id}>
                   <div className="avatar">{p.name?.[0]?.toUpperCase()}</div>
                   <b>{p.name} {p.id === uid ? '(you)' : ''} {p.isHost ? '★' : ''}</b>
-                  <span>{p.score || 0} pts</span>
+                  <span>{gameRoom?.scores?.[p.id] ?? p.score ?? 0} pts</span>
                 </div>
               ))}
               {host && (
@@ -425,8 +462,8 @@ function App() {
                       <p>Participation is optional. Passing is always allowed.</p>
                       {uid === gameRoom.player1Id && (
                         <div className="row">
-                          <button className="secondary" onClick={completeRound}>PASS</button>
-                          <button className="primary" onClick={completeRound}>DONE</button>
+                          <button className="secondary" onClick={() => completeRound(true)}>PASS</button>
+                          <button className="primary" onClick={() => completeRound(false)}>DONE</button>
                         </div>
                       )}
                     </div>
@@ -435,6 +472,11 @@ function App() {
                   {phase === 'completed' && (
                     <>
                       <h2>🎉 ROUND COMPLETED!</h2>
+                      <p>
+                        {gameRoom.roundResult === 'passed'
+                          ? 'Player 1 passed. Eligible players received 5 points.'
+                          : 'Challenge completed. Player 1 received 10 points and Player 2 received 5.'}
+                      </p>
                       <p>Ready for another round?</p>
                       {host ? (
                         <button className="primary full" onClick={nextRound}>NEXT ROUND 🎲</button>
