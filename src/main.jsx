@@ -284,27 +284,30 @@ function App() {
       'action'
     ];
 
-    if (!activePhases.includes(gameRoom?.gamePhase)) return;
-
     try {
       const roomRef = doc(db, 'rooms', room);
 
-      await runTransaction(db, async tx => {
+      const skipped = await runTransaction(db, async tx => {
         const snap = await tx.get(roomRef);
 
-        if (!snap.exists()) throw new Error('Room not found.');
+        if (!snap.exists()) {
+          throw new Error('Room not found.');
+        }
 
         const data = snap.data();
 
-        // Only the host can skip an unfinished round; the phase guard
-        // ensures that the round can award points only once.
+        // Host may skip any active round, but never a completed round.
         if (
           data.hostId !== uid ||
+          data.status !== 'playing' ||
           !activePhases.includes(data.gamePhase)
-        ) return;
+        ) {
+          return false;
+        }
 
         const scores = { ...(data.scores || {}) };
 
+        // Award every player currently present in the latest player snapshot.
         players.forEach(p => {
           scores[p.id] = (scores[p.id] || 0) + 5;
         });
@@ -314,9 +317,15 @@ function App() {
           gamePhase: 'completed',
           roundResult: 'skipped'
         });
+
+        return true;
       });
 
-      setNotice('Round skipped! Everyone received 5 points.');
+      setNotice(
+        skipped
+          ? 'Round skipped! Everyone received 5 points.'
+          : 'This round has already ended or cannot be skipped.'
+      );
     } catch (e) {
       console.error('TRUTHIFY skip error:', e);
       setNotice(`${e.code || 'Error'}: ${e.message}`);
@@ -457,12 +466,11 @@ function App() {
                 <>
                   <p className="muted">Everyone sees the same round and player selections.</p>
 
-                  {host &&
-                    ['waiting_player1', 'choose_type', 'waiting_player2',
-                     'submit_prompt', 'action'].includes(phase) && (
-                      <button className="secondary full" onClick={skipRound}>
-                        ⏭ SKIP ROUND — EVERYONE +5
-                      </button>
+                  {/* Host-only skip button: visible at every active stage of a round. */}
+                  {host && gameRoom?.status === 'playing' && (
+                    <button className="secondary full" onClick={skipRound}>
+                      ⏭ SKIP ROUND — EVERYONE +5
+                    </button>
                   )}
 
                   <h3>Player 1</h3>
