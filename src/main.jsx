@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { collection, doc, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, addDoc, updateDoc, limit } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, onSnapshot, orderBy, query, runTransaction, serverTimestamp, setDoc, addDoc, updateDoc, limit } from 'firebase/firestore';
 import { db, ensureSignedIn, firebaseReady } from './firebase';
 import './style.css';
 
@@ -48,7 +48,48 @@ function App(){
     setBusy(false);
   }
 }
- async function joinRoom(){if(!name.trim()||!roomInput.trim()||!uid)return;setBusy(true);const c=roomInput.trim().toUpperCase();try{await runTransaction(db,async tx=>{const r=await tx.get(doc(db,'rooms',c));if(!r.exists())throw new Error('Room not found. Check the code.');const p=await tx.get(collection(db,'rooms',c,'players'));if(!p.docs.some(d=>d.id===uid)&&p.size>=13)throw new Error('This room already has 13 players.');tx.set(doc(db,'rooms',c,'players',uid),{name:name.trim().slice(0,20),isHost:false,score:0,joinedAt:serverTimestamp()});});setRoom(c);setNotice('You joined the room.');}catch(e){setNotice(e.message)}finally{setBusy(false)}}
+ const joinRoom = async () => {
+  if (!name.trim() || !roomInput.trim() || !uid) return;
+
+  setBusy(true);
+  const c = roomInput.trim().toUpperCase();
+
+  try {
+    const roomRef = doc(db, 'rooms', c);
+    const roomSnap = await getDoc(roomRef);
+
+    if (!roomSnap.exists()) {
+      throw new Error('Room not found. Check the code.');
+    }
+
+    const playersRef = collection(db, 'rooms', c, 'players');
+    const playersSnap = await getDocs(playersRef);
+
+    const playerRef = doc(db, 'rooms', c, 'players', uid);
+    const alreadyJoined = playersSnap.docs.some(d => d.id === uid);
+
+    if (!alreadyJoined && playersSnap.size >= 13) {
+      throw new Error('This room already has 13 players.');
+    }
+
+    await setDoc(playerRef, {
+      uid: uid,
+      name: name.trim().slice(0, 20),
+      isHost: false,
+      score: 0,
+      joinedAt: serverTimestamp()
+    });
+
+    setRoom(c);
+    setNotice('You joined the room.');
+
+  } catch (e) {
+    console.error('TRUTHIFY joinRoom error:', e);
+    setNotice(`${e.code || 'Error'}: ${e.message}`);
+  } finally {
+    setBusy(false);
+  }
+}
  async function start(){await updateDoc(doc(db,'rooms',room),{status:'playing'});}
  async function choose(type){if(type==='truth'&&mode==='dare'||type==='dare'&&mode==='truth')return;const arr=type==='truth'?truths:dares;setPrompt({type,text:arr[Math.floor(Math.random()*arr.length)]});}
  async function finish(pass=false){if(!prompt)return;try{const r=doc(db,'rooms',room);await runTransaction(db,async tx=>{const snap=await tx.get(r);const data=snap.data();const next=(data.turnIndex+1)%Math.max(players.length,1);tx.update(r,{turnIndex:next,round:data.round+(next===0?1:0)});if(!pass&&players[data.turnIndex]?.id===uid){const meRef=doc(db,'rooms',room,'players',uid);const ps=await tx.get(meRef);if(ps.exists())tx.update(meRef,{score:(ps.data().score||0)+10});}});setPrompt(null);}catch(e){setNotice(e.message)}}
