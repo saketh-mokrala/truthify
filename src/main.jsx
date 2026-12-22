@@ -19,9 +19,11 @@ function App() {
   const [gameRoom, setGameRoom] = useState(null);
   const [chat, setChat] = useState('');
   const [challengeDraft, setChallengeDraft] = useState('');
+  const [responseDraft, setResponseDraft] = useState('');
   const [notice, setNotice] = useState('');
   const [mode, setMode] = useState('both');
   const [busy, setBusy] = useState(false);
+  const [countdown, setCountdown] = useState(0);
 
   const me = players.find(p => p.id === uid);
   const host = !!me?.isHost;
@@ -65,6 +67,75 @@ function App() {
       unsubR();
     };
   }, [room]);
+
+  // The host device automatically selects the next player when a phase is ready.
+  useEffect(() => {
+    if (!host || !room || !gameRoom || players.length < 2) return;
+
+    async function autoSelect() {
+      const roomRef = doc(db, 'rooms', room);
+      try {
+        await runTransaction(db, async tx => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (data.gamePhase === 'waiting_player1') {
+            const selected = players[Math.floor(Math.random() * players.length)];
+            tx.update(roomRef, {
+              player1Id: selected.id, player2Id: null, choice: null,
+              challengeText: '', responseText: '', roundResult: null,
+              gamePhase: 'choose_type'
+            });
+          } else if (data.gamePhase === 'waiting_player2') {
+            const candidates = players.filter(p => p.id !== data.player1Id);
+            if (!candidates.length) return;
+            const selected = candidates[Math.floor(Math.random() * candidates.length)];
+            tx.update(roomRef, { player2Id: selected.id, gamePhase: 'submit_prompt' });
+          }
+        });
+      } catch (e) {
+        console.error('TRUTHIFY automatic selection error:', e);
+        setNotice(`${e.code || 'Error'}: ${e.message}`);
+      }
+    }
+
+    if (gameRoom.gamePhase === 'waiting_player1' || gameRoom.gamePhase === 'waiting_player2') {
+      autoSelect();
+    }
+  }, [host, room, gameRoom?.gamePhase, players]);
+
+  // Every connected client can advance the shared countdown; the transaction
+  // and Firestore rules ensure that only one client wins each phase transition.
+  useEffect(() => {
+    if (!room || !gameRoom || !['answer_countdown', 'reveal'].includes(gameRoom.gamePhase)) return;
+    const startedAt = gameRoom.phaseStartedAt?.toMillis?.();
+    if (!startedAt) return;
+    const duration = gameRoom.gamePhase === 'answer_countdown' ? 5000 : 10000;
+    const wait = Math.max(0, startedAt + duration - Date.now() + 1200);
+    const timer = setTimeout(async () => {
+      const roomRef = doc(db, 'rooms', room);
+      try {
+        await runTransaction(db, async tx => {
+          const snap = await tx.get(roomRef);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (data.gamePhase === 'answer_countdown') {
+            tx.update(roomRef, { gamePhase: 'reveal', phaseStartedAt: serverTimestamp() });
+          } else if (data.gamePhase === 'reveal') {
+            tx.update(roomRef, {
+              round: (data.round || 1) + 1, player1Id: null, player2Id: null,
+              choice: null, challengeText: '', responseText: '', roundResult: null,
+              phaseStartedAt: null, gamePhase: 'waiting_player1'
+            });
+          }
+        });
+      } catch (e) {
+        console.error('TRUTHIFY countdown transition error:', e);
+        setNotice(`${e.code || 'Error'}: ${e.message}`);
+      }
+    }, wait);
+    return () => clearTimeout(timer);
+  }, [room, gameRoom?.gamePhase, gameRoom?.phaseStartedAt]);
 
   async function createRoom() {
     if (!name.trim() || !uid) return;
@@ -159,26 +230,6 @@ function App() {
     }
   }
 
-  async function selectPlayer1() {
-    if (!host || gameRoom?.gamePhase !== 'waiting_player1') return;
-    if (players.length < 2) {
-      setNotice('At least 2 players are needed.');
-      return;
-    }
-    try {
-      const selected = players[Math.floor(Math.random() * players.length)];
-      await updateDoc(doc(db, 'rooms', room), {
-        player1Id: selected.id,
-        player2Id: null,
-        choice: null,
-        challengeText: '',
-        gamePhase: 'choose_type'
-      });
-    } catch (e) {
-      setNotice(`${e.code || 'Error'}: ${e.message}`);
-    }
-  }
-
   async function choose(type) {
     if (uid !== gameRoom?.player1Id || gameRoom?.gamePhase !== 'choose_type') return;
     if (type === 'truth' && gameRoom?.mode === 'dare') return;
@@ -187,24 +238,6 @@ function App() {
       await updateDoc(doc(db, 'rooms', room), {
         choice: type,
         gamePhase: 'waiting_player2'
-      });
-    } catch (e) {
-      setNotice(`${e.code || 'Error'}: ${e.message}`);
-    }
-  }
-
-  async function selectPlayer2() {
-    if (!host || gameRoom?.gamePhase !== 'waiting_player2') return;
-    const candidates = players.filter(p => p.id !== gameRoom.player1Id);
-    if (!candidates.length) {
-      setNotice('No other player is available.');
-      return;
-    }
-    try {
-      const selected = candidates[Math.floor(Math.random() * candidates.length)];
-      await updateDoc(doc(db, 'rooms', room), {
-        player2Id: selected.id,
-        gamePhase: 'submit_prompt'
       });
     } catch (e) {
       setNotice(`${e.code || 'Error'}: ${e.message}`);
@@ -228,122 +261,39 @@ function App() {
 
   async function completeRound(pass = false) {
     if (uid !== gameRoom?.player1Id || gameRoom?.gamePhase !== 'action') return;
+    const response = responseDraft.trim();
+    if (!pass && !response) {
+      setNotice('Please enter at least one character before pressing DONE.');
+      return;
+    }
 
     try {
       const roomRef = doc(db, 'rooms', room);
-
       await runTransaction(db, async tx => {
         const snap = await tx.get(roomRef);
-
-        if (!snap.exists()) {
-          throw new Error('Room not found.');
-        }
-
+        if (!snap.exists()) throw new Error('Room not found.');
         const data = snap.data();
-
-        // Only the first valid response can score this round.
         if (data.gamePhase !== 'action' || data.player1Id !== uid) return;
-
         const scores = { ...(data.scores || {}) };
-
         if (pass) {
-          // Every current player except Player 1 receives 5 points.
           players.forEach(p => {
-            if (p.id !== data.player1Id) {
-              scores[p.id] = (scores[p.id] || 0) + 5;
-            }
+            if (p.id !== data.player1Id) scores[p.id] = (scores[p.id] || 0) + 5;
           });
         } else {
           scores[data.player1Id] = (scores[data.player1Id] || 0) + 10;
-
-          if (data.player2Id) {
-            scores[data.player2Id] = (scores[data.player2Id] || 0) + 5;
-          }
+          if (data.player2Id) scores[data.player2Id] = (scores[data.player2Id] || 0) + 5;
         }
-
         tx.update(roomRef, {
           scores,
-          gamePhase: 'completed',
-          roundResult: pass ? 'passed' : 'completed'
+          responseText: pass ? 'Player 1 passed this round.' : response.slice(0, 500),
+          roundResult: pass ? 'passed' : 'completed',
+          gamePhase: 'answer_countdown',
+          phaseStartedAt: serverTimestamp()
         });
       });
+      setResponseDraft('');
     } catch (e) {
-      console.error('TRUTHIFY scoring error:', e);
-      setNotice(`${e.code || 'Error'}: ${e.message}`);
-    }
-  }
-
-  async function skipRound() {
-    if (!host || gameRoom?.status !== 'playing') return;
-
-    const activePhases = [
-      'waiting_player1',
-      'choose_type',
-      'waiting_player2',
-      'submit_prompt',
-      'action'
-    ];
-
-    try {
-      const roomRef = doc(db, 'rooms', room);
-
-      const skipped = await runTransaction(db, async tx => {
-        const snap = await tx.get(roomRef);
-
-        if (!snap.exists()) {
-          throw new Error('Room not found.');
-        }
-
-        const data = snap.data();
-
-        // Host may skip any active round, but never a completed round.
-        if (
-          data.hostId !== uid ||
-          data.status !== 'playing' ||
-          !activePhases.includes(data.gamePhase)
-        ) {
-          return false;
-        }
-
-        const scores = { ...(data.scores || {}) };
-
-        // Award every player currently present in the latest player snapshot.
-        players.forEach(p => {
-          scores[p.id] = (scores[p.id] || 0) + 5;
-        });
-
-        tx.update(roomRef, {
-          scores,
-          gamePhase: 'completed',
-          roundResult: 'skipped'
-        });
-
-        return true;
-      });
-
-      setNotice(
-        skipped
-          ? 'Round skipped! Everyone received 5 points.'
-          : 'This round has already ended or cannot be skipped.'
-      );
-    } catch (e) {
-      console.error('TRUTHIFY skip error:', e);
-      setNotice(`${e.code || 'Error'}: ${e.message}`);
-    }
-  }
-
-  async function nextRound() {
-    if (!host || gameRoom?.gamePhase !== 'completed') return;
-    try {
-      await updateDoc(doc(db, 'rooms', room), {
-        round: (gameRoom.round || 1) + 1,
-        player1Id: null,
-        player2Id: null,
-        choice: null,
-        challengeText: '',
-        gamePhase: 'waiting_player1'
-      });
-    } catch (e) {
+      console.error('TRUTHIFY response submission error:', e);
       setNotice(`${e.code || 'Error'}: ${e.message}`);
     }
   }
@@ -371,6 +321,20 @@ function App() {
     setGameRoom(null);
     setChallengeDraft('');
   }
+
+  useEffect(() => {
+    if (!gameRoom || !['answer_countdown', 'reveal'].includes(gameRoom.gamePhase)) {
+      setCountdown(0);
+      return;
+    }
+    const startedAt = gameRoom.phaseStartedAt?.toMillis?.();
+    if (!startedAt) return;
+    const duration = gameRoom.gamePhase === 'answer_countdown' ? 5000 : 10000;
+    const update = () => setCountdown(Math.max(0, Math.ceil((startedAt + duration - Date.now()) / 1000)));
+    update();
+    const interval = setInterval(update, 200);
+    return () => clearInterval(interval);
+  }, [gameRoom?.gamePhase, gameRoom?.phaseStartedAt]);
 
   const player1 = players.find(p => p.id === gameRoom?.player1Id);
   const player2 = players.find(p => p.id === gameRoom?.player2Id);
@@ -465,20 +429,8 @@ function App() {
               ) : (
                 <>
                   <p className="muted">Everyone sees the same round and player selections.</p>
-
-                  {/* Host-only skip button: visible at every active stage of a round. */}
-                  {host && gameRoom?.status === 'playing' && (
-                    <button className="secondary full" onClick={skipRound}>
-                      ⏭ SKIP ROUND — EVERYONE +5
-                    </button>
-                  )}
-
                   <h3>Player 1</h3>
                   <div className="prompt">{player1?.name || 'Waiting for selection'}</div>
-
-                  {host && phase === 'waiting_player1' && (
-                    <button className="primary full" onClick={selectPlayer1}>🎲 SELECT PLAYER 1</button>
-                  )}
 
                   {phase === 'choose_type' && (
                     uid === gameRoom.player1Id ? (
@@ -493,10 +445,6 @@ function App() {
                   )}
 
                   {gameRoom.choice && <h2>{gameRoom.choice === 'truth' ? '💬 TRUTH' : '⚡ DARE'}</h2>}
-
-                  {host && phase === 'waiting_player2' && (
-                    <button className="primary full" onClick={selectPlayer2}>🎲 SELECT PLAYER 2</button>
-                  )}
 
                   {gameRoom.player2Id && (
                     <>
@@ -528,29 +476,36 @@ function App() {
                       <h2>{gameRoom.challengeText}</h2>
                       <p>Participation is optional. Passing is always allowed.</p>
                       {uid === gameRoom.player1Id && (
-                        <div className="row">
-                          <button className="secondary" onClick={() => completeRound(true)}>PASS</button>
-                          <button className="primary" onClick={() => completeRound(false)}>DONE</button>
-                        </div>
+                        <>
+                          <textarea
+                            placeholder="Type your response here..."
+                            value={responseDraft}
+                            onChange={e => setResponseDraft(e.target.value)}
+                            maxLength={500}
+                            rows={3}
+                          />
+                          <div className="row">
+                            <button className="secondary" onClick={() => completeRound(true)}>PASS</button>
+                            <button className="primary" onClick={() => completeRound(false)} disabled={!responseDraft.trim()}>DONE</button>
+                          </div>
+                        </>
                       )}
                     </div>
                   )}
 
-                  {phase === 'completed' && (
-                    <>
-                      <h2>🎉 ROUND COMPLETED!</h2>
-                      <p>
-                        {gameRoom.roundResult === 'skipped'
-                          ? 'Host skipped the round. Everyone received 5 points!'
-                          : gameRoom.roundResult === 'passed'
-                            ? 'Player 1 passed. Eligible players received 5 points.'
-                            : 'Challenge completed. Player 1 received 10 points and Player 2 received 5.'}
-                      </p>
-                      <p>Ready for another round?</p>
-                      {host ? (
-                        <button className="primary full" onClick={nextRound}>NEXT ROUND 🎲</button>
-                      ) : <p className="muted">Waiting for the host to start the next round.</p>}
-                    </>
+                  {phase === 'answer_countdown' && (
+                    <div className="prompt">
+                      <h2>⏳ GET READY...</h2>
+                      <p>The response will be revealed in <strong>{countdown}</strong> seconds.</p>
+                    </div>
+                  )}
+
+                  {phase === 'reveal' && (
+                    <div className="prompt">
+                      <h2>🎉 RESPONSE REVEAL</h2>
+                      <p>{gameRoom.responseText}</p>
+                      <small>The next round starts in {countdown} seconds.</small>
+                    </div>
                   )}
                 </>
               )}
