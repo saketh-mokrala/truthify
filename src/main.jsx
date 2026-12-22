@@ -104,28 +104,58 @@ function App() {
     }
   }, [host, room, gameRoom?.gamePhase, players]);
 
-  // Every connected client can advance the shared countdown; the transaction
-  // and Firestore rules ensure that only one client wins each phase transition.
+  // Strict shared timer: a phase can only advance once, and only after its
+  // full duration has elapsed. Firestore rules also enforce the server time.
   useEffect(() => {
-    if (!room || !gameRoom || !['answer_countdown', 'reveal'].includes(gameRoom.gamePhase)) return;
+    if (!room || !gameRoom ||
+        !['answer_countdown', 'reveal'].includes(gameRoom.gamePhase)) {
+      return;
+    }
+
+    const phase = gameRoom.gamePhase;
     const startedAt = gameRoom.phaseStartedAt?.toMillis?.();
     if (!startedAt) return;
-    const duration = gameRoom.gamePhase === 'answer_countdown' ? 5000 : 10000;
-    const wait = Math.max(0, startedAt + duration - Date.now() + 1200);
+
+    const duration = phase === 'answer_countdown' ? 5000 : 10000;
+    const wait = Math.max(0, startedAt + duration - Date.now() + 800);
+
     const timer = setTimeout(async () => {
       const roomRef = doc(db, 'rooms', room);
+
       try {
         await runTransaction(db, async tx => {
           const snap = await tx.get(roomRef);
           if (!snap.exists()) return;
+
           const data = snap.data();
-          if (data.gamePhase === 'answer_countdown') {
-            tx.update(roomRef, { gamePhase: 'reveal', phaseStartedAt: serverTimestamp() });
-          } else if (data.gamePhase === 'reveal') {
+
+          // Ignore stale timers from a previous phase or duplicate attempts.
+          if (data.gamePhase !== phase) return;
+
+          const currentStart = data.phaseStartedAt?.toMillis?.();
+          if (!currentStart) return;
+
+          const requiredTime = phase === 'answer_countdown' ? 5000 : 10000;
+
+          // Do not attempt a transition until the full phase duration passes.
+          if (Date.now() < currentStart + requiredTime) return;
+
+          if (phase === 'answer_countdown') {
             tx.update(roomRef, {
-              round: (data.round || 1) + 1, player1Id: null, player2Id: null,
-              choice: null, challengeText: '', responseText: '', roundResult: null,
-              phaseStartedAt: null, gamePhase: 'waiting_player1'
+              gamePhase: 'reveal',
+              phaseStartedAt: serverTimestamp()
+            });
+          } else {
+            tx.update(roomRef, {
+              round: (data.round || 1) + 1,
+              player1Id: null,
+              player2Id: null,
+              choice: null,
+              challengeText: '',
+              responseText: '',
+              roundResult: null,
+              phaseStartedAt: null,
+              gamePhase: 'waiting_player1'
             });
           }
         });
@@ -134,6 +164,7 @@ function App() {
         setNotice(`${e.code || 'Error'}: ${e.message}`);
       }
     }, wait);
+
     return () => clearTimeout(timer);
   }, [room, gameRoom?.gamePhase, gameRoom?.phaseStartedAt]);
 
